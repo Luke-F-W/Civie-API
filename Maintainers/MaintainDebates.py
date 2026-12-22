@@ -147,7 +147,7 @@ def getsectiontitles(obj):
 
 #gets one page of results, retrying if the api misbehaves
 def fetchpage(skip):
-    url = "https://api.oireachtas.ie/v1/debates?skip=" + str(skip) + "&limit=1000"
+    url = "https://api.oireachtas.ie/v1/debates?skip=" + str(skip) + "&limit=500"
     for attempt in range(1, 6):
         try:
             print(f"Requesting {url} (try {attempt}/5)")
@@ -254,9 +254,9 @@ while True:
         del jsondump
 
     print(f"Page done. Inserted: {inserted}, skipped: {skipped}, failed: {failed}")
-    if len(response) < 1000:
+    if len(response) < 500:
         break
-    skip += 1000
+    skip += 500
     time.sleep(0.1)
 
 conn.close()
