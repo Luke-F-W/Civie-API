@@ -7,13 +7,14 @@ just to query by, then the last section is JSON of the object which will be
 returned to the end client via my super cool API
 """
 from lxml import etree
-import os, re, unicodedata, json, requests, time, sqlite3
+import re, unicodedata, json, requests, time, sqlite3
+
+# show prints straight away, even when run through another script
+import sys
+sys.stdout.reconfigure(line_buffering=True)
 
 #paths
 dbpath = "/var/www/flask_app/Database/civie.db"
-conn = sqlite3.connect(dbpath)
-cur = conn.cursor()
-skip = 0
 
 # the xml files use this "namespace" prefix
 ns = {"akn": "http://docs.oasis-open.org/legaldocml/ns/akn/3.0/CSD13"}
@@ -41,7 +42,8 @@ def getpeople(xml_content):
     people = {}
     for person in tree.findall(".//akn:TLCPerson", ns):
         code = person.get("href").split("/")[-1]
-        people[person.get("eId").lower()] = {
+        #normalised the same way as speech "by", so they match
+        people[normalisename(person.get("eId"))] = {
             "name": person.get("showAs"),
             "membercode": code,
             "imageURL": "https://data.oireachtas.ie/ie/oireachtas/member/" + code + "/image/large"
@@ -64,7 +66,6 @@ def parse_speech(speech, people):
 
     #figure out who said it, using the people dict if we can
     by = normalisename(speech.get("by", ""))
-    by = by.replace("#", "")
     person = people.get(by)
 
     if person:
@@ -85,8 +86,10 @@ def parse_speech(speech, people):
 def parse_debate_xml(xml_content, people):
     tree = etree.fromstring(xml_content)
 
-    #title is in one of either block
-    title_block = tree.find(".//akn:block[@name='committee_en']", ns) or tree.find(".//akn:block[@name='proponent_en']", ns)
+    #title is in one of either block ("is None" because text-only elements count as False)
+    title_block = tree.find(".//akn:block[@name='committee_en']", ns)
+    if title_block is None:
+        title_block = tree.find(".//akn:block[@name='proponent_en']", ns)
     title = get_text(title_block)
 
     #go through every section and collect its speeches
@@ -142,43 +145,83 @@ def getsectiontitles(obj):
             titles.append(title)
     return "|".join(titles)
 
-#uris of the debates already in the table
-existing = {row[0] for row in cur.execute("SELECT json_extract(JSON, '$.debateRecord.uri') FROM debates")}
+#gets one page of results, retrying if the api misbehaves
+def fetchpage(skip):
+    url = "https://api.oireachtas.ie/v1/debates?skip=" + str(skip) + "&limit=1000"
+    for attempt in range(1, 6):
+        try:
+            print(f"Requesting {url} (try {attempt}/5)")
+            r = requests.get(url, timeout=60)
+            r.raise_for_status()
+            return r.json().get("results")
+        except requests.RequestException as e:
+            print(f"API error: {e}")
+            if attempt < 5:
+                print(f"Waiting {5 * attempt}s before retrying")
+                time.sleep(5 * attempt)
+    raise SystemExit("Oireachtas API still failing, giving up")
 
+
+print(f"Opening database: {dbpath}")
+conn = sqlite3.connect(dbpath, timeout=30)
+cur = conn.cursor()
+
+#index on the uri so checking for duplicates is quick
+print("Checking uri index (slow the first time while it builds)...")
+start = time.time()
+cur.execute("CREATE INDEX IF NOT EXISTS idx_debate_uri ON debates (json_extract(JSON, '$.debateRecord.uri'))")
+conn.commit()
+print(f"Index ready in {time.time() - start:.1f}s")
+
+skip = 0
 recordno = 0
+inserted = 0
+skipped = 0
+failed = 0
 
 #looks for records not in the database already
 while True:
-    url = "https://api.oireachtas.ie/v1/debates?skip=" + str(skip) + "&limit=1000"
-    response = requests.get(url)
-    response = response.json().get("results")
+    response = fetchpage(skip)
     if not response:
+        print("No more results")
         break
+    print(f"Got {len(response)} debates (skip={skip})")
 
     for b in response:
         debate = b["debateRecord"]
+        number = recordno
+        recordno += 1
 
         #skip if the debate is already in the table
-        if debate["uri"] in existing:
-            print("Skipped. DebateNo: " + str(recordno))
-            recordno += 1
+        if cur.execute(
+            "SELECT 1 FROM debates WHERE json_extract(JSON, '$.debateRecord.uri') = ?",
+            (debate["uri"],)
+        ).fetchone():
+            print(f"Skipped. DebateNo: {number}")
+            skipped += 1
             continue
+
+        print(f"New debate. DebateNo: {number}, date: {b['contextDate']}")
 
         #if this debate has an xml version available, download and parse it
         xml_entry = debate.get("formats", {}).get("xml")
         if xml_entry:
             try:
+                print(f"  Downloading {xml_entry['uri']}")
                 r = requests.get(xml_entry["uri"], timeout=10)
+                r.raise_for_status()
                 people = getpeople(r.content)
                 b["debatestuff"] = parse_debate_xml(r.content, people)
+                print(f"  Parsed {len(b['debatestuff']['sections'])} sections, {len(people)} people")
             except Exception as e:
-                print(f"failed {xml_entry['uri']}: {e}")
+                print(f"  Failed {xml_entry['uri']}: {e}")
+                failed += 1
                 continue
             del r, people  # free the raw xml + people dict as soon as parsing is done
             time.sleep(0.1)
+        else:
+            print("  No XML available, saving without speeches")
 
-        print("[SQL STATEMENT INSERTED]. DebateNo: " + str(recordno))
-        recordno += 1
         contextdate = b["contextDate"]
         membercodes = getmembercodes(b)
         titles = getsectiontitles(b)
@@ -203,10 +246,14 @@ while True:
             namesofmembers,
             jsondump
         ))
+        conn.commit()  # commit each one so the database isn't locked during downloads
+        inserted += 1
+        print(f"  [INSERTED] DebateNo: {number}")
+
         b.pop("debatestuff", None)
         del jsondump
 
-    conn.commit()
+    print(f"Page done. Inserted: {inserted}, skipped: {skipped}, failed: {failed}")
     if len(response) < 1000:
         break
     skip += 1000
@@ -214,4 +261,4 @@ while True:
 
 conn.close()
 
-print("done")
+print(f"Done. Inserted: {inserted}, skipped: {skipped}, failed: {failed}")

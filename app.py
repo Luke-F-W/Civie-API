@@ -101,6 +101,16 @@ def runquestion():
 def runmember(id):
     return getmember(id)
 
+@app.route("/API/clicks", methods=["GET"])
+@limiter.limit("3600 per minute")
+def runclicks():
+    return getclicks()
+
+@app.route("/API/clicks", methods=["POST"])
+@limiter.limit("3600 per minute")
+def runaddclick():
+    return addclick()
+
 # Shows every party currently in the Dáil
 @app.route("/API/sector/party")
 @limiter.limit(RATE_LIMIT)
