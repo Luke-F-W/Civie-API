@@ -19,6 +19,7 @@ from members import apimember
 from idsearch import getmember
 from partygetter import apiparty
 from config import RATE_LIMIT
+from clicker import getclicks, addclick
 
 app = Flask(__name__)
 
@@ -41,7 +42,8 @@ CORS(app, origins=[
     "http://localhost:5500",
     "http://127.0.0.1:5500",
     "http://192.168.128.150:5500",
-    "https://dynamic.civie.ie",
+    "https://lukefw.dev",
+    "https://www.lukefw.dev",
 ])
 
 # Rate limiting configuration
