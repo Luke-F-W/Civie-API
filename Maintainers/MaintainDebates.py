@@ -1,10 +1,11 @@
 """
-This scans the Oireachtas debates API and adds any debate not already in the
-SQLite database to the debates table. For each new debate the xml is downloaded
-and parsed into debatestuff (title, sections, speeches). The SQLite database has
-many fields for just general data on the record, like membercodes, titles etc...
-just to query by, then the last section is JSON of the object which will be
-returned to the end client via my super cool API
+This scans the Oireachtas debates API. Debates not already in the SQLite database
+are added to the debates table, and debates whose API record has changed are
+replaced. For each new or changed debate the xml is downloaded and parsed into
+debatestuff (title, sections, speeches). The SQLite database has many fields for
+just general data on the record, like membercodes, titles etc... just to query by,
+then the last section is JSON of the object which will be returned to the end
+client via my super cool API
 """
 from lxml import etree
 import re, unicodedata, json, requests, time, sqlite3
@@ -145,6 +146,12 @@ def getsectiontitles(obj):
             titles.append(title)
     return "|".join(titles)
 
+#compares the stored JSON with the api object, ignoring the debatestuff we added
+def isunchanged(storedjson, apiobj):
+    stored = json.loads(storedjson)
+    stored.pop("debatestuff", None)
+    return stored == apiobj
+
 #gets one page of results, retrying if the api misbehaves
 def fetchpage(skip):
     url = "https://api.oireachtas.ie/v1/debates?skip=" + str(skip) + "&limit=500"
@@ -176,10 +183,11 @@ print(f"Index ready in {time.time() - start:.1f}s")
 skip = 0
 recordno = 0
 inserted = 0
+updated = 0
 skipped = 0
 failed = 0
 
-#looks for records not in the database already
+#looks for new or changed records
 while True:
     response = fetchpage(skip)
     if not response:
@@ -192,16 +200,19 @@ while True:
         number = recordno
         recordno += 1
 
-        #skip if the debate is already in the table
-        if cur.execute(
-            "SELECT 1 FROM debates WHERE json_extract(JSON, '$.debateRecord.uri') = ?",
+        existing = cur.execute(
+            "SELECT rowid, JSON FROM debates WHERE json_extract(JSON, '$.debateRecord.uri') = ?",
             (debate["uri"],)
-        ).fetchone():
+        ).fetchone()
+
+        #skip if the stored copy matches the api
+        if existing and isunchanged(existing[1], b):
             print(f"Skipped. DebateNo: {number}")
             skipped += 1
             continue
 
-        print(f"New debate. DebateNo: {number}, date: {b['contextDate']}")
+        label = "Changed" if existing else "New"
+        print(f"{label} debate. DebateNo: {number}, date: {b['contextDate']}")
 
         #if this debate has an xml version available, download and parse it
         xml_entry = debate.get("formats", {}).get("xml")
@@ -214,6 +225,7 @@ while True:
                 b["debatestuff"] = parse_debate_xml(r.content, people)
                 print(f"  Parsed {len(b['debatestuff']['sections'])} sections, {len(people)} people")
             except Exception as e:
+                #any old row is left alone and gets retried next run
                 print(f"  Failed {xml_entry['uri']}: {e}")
                 failed += 1
                 continue
@@ -222,38 +234,42 @@ while True:
         else:
             print("  No XML available, saving without speeches")
 
-        contextdate = b["contextDate"]
         membercodes = getmembercodes(b)
-        titles = getsectiontitles(b)
-        housecode = debate["house"]["houseCode"]
-        debatetype = debate["debateType"]
-        jsondump = json.dumps(b, ensure_ascii=False)
-        namesofmembers = codestonames(membercodes) if membercodes else ""
-
-        #add data to SQLite database
-        cur.execute("""
-            INSERT INTO debates (
-            ContextDate, MemberCodes, DebateTitles,
-            HouseCode, DebateType, NamesOfMembers, JSON
-            )
-            VALUES (?,?,?,?,?,?,?)
-        """, (
-            contextdate,
+        values = (
+            b["contextDate"],
             membercodes,
-            titles,
-            housecode,
-            debatetype,
-            namesofmembers,
-            jsondump
-        ))
+            getsectiontitles(b),
+            debate["house"]["houseCode"],
+            debate["debateType"],
+            codestonames(membercodes) if membercodes else "",
+            json.dumps(b, ensure_ascii=False)
+        )
+
+        if existing:
+            cur.execute("""
+                UPDATE debates SET
+                ContextDate = ?, MemberCodes = ?, DebateTitles = ?,
+                HouseCode = ?, DebateType = ?, NamesOfMembers = ?, JSON = ?
+                WHERE rowid = ?
+            """, values + (existing[0],))
+            updated += 1
+            print(f"  [UPDATED] DebateNo: {number}")
+        else:
+            cur.execute("""
+                INSERT INTO debates (
+                ContextDate, MemberCodes, DebateTitles,
+                HouseCode, DebateType, NamesOfMembers, JSON
+                )
+                VALUES (?,?,?,?,?,?,?)
+            """, values)
+            inserted += 1
+            print(f"  [INSERTED] DebateNo: {number}")
         conn.commit()  # commit each one so the database isn't locked during downloads
-        inserted += 1
-        print(f"  [INSERTED] DebateNo: {number}")
 
         b.pop("debatestuff", None)
-        del jsondump
+        del values
 
-    print(f"Page done. Inserted: {inserted}, skipped: {skipped}, failed: {failed}")
+    print(f"Page done. Inserted: {inserted}, updated: {updated}, skipped: {skipped}, failed: {failed}")
     if len(response) < 500:
         break
     skip += 500
@@ -261,4 +277,4 @@ while True:
 
 conn.close()
 
-print(f"Done. Inserted: {inserted}, skipped: {skipped}, failed: {failed}")
+print(f"Done. Inserted: {inserted}, updated: {updated}, skipped: {skipped}, failed: {failed}")

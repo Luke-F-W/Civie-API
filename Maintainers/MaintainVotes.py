@@ -1,17 +1,18 @@
 """
-This scans the Oireachtas votes API and adds any vote not already in the
-SQLite database to the votes table. The SQLite database has many fields for just
-general data on the record, like membercodes, tallies, dates etc... just to query
-by, then the last section is JSON of the object which will be returned to the end
-client via my super cool API
+This scans the Oireachtas votes API. Votes not already in the SQLite database are
+added to the votes table, and votes whose JSON has changed are updated. The SQLite
+database has many fields for just general data on the record, like membercodes,
+tallies, dates etc... just to query by, then the last section is JSON of the object
+which will be returned to the end client via my super cool API
 """
-import requests, json, sqlite3, os, time
+import requests, json, sqlite3
 
 #paths
 dbpath = "/var/www/flask_app/Database/civie.db"
-conn = sqlite3.connect(dbpath)
+
+print(f"Opening database: {dbpath}")
+conn = sqlite3.connect(dbpath, timeout=30)
 cur = conn.cursor()
-skip = 0
 
 #changes membercodes to names
 def codestonames(codes):
@@ -22,102 +23,102 @@ def codestonames(codes):
         names.append(name)
     return " | ".join(names)
 
-#uris of the votes already in the table
-existing = {row[0] for row in cur.execute("SELECT json_extract(JSON, '$.division.uri') FROM votes")}
+#gets the membercodes and tally for one side of a vote
+def readside(division, key):
+    side = (division.get("tallies") or {}).get(key)
+    if not side:
+        return "", 0, ""
+    codes = []
+    for m in side.get("members") or []:
+        code = m.get("member", {}).get("memberCode")
+        if code:
+            codes.append(code)
+    membercodes = "|".join(codes)
+    names = codestonames(membercodes) if membercodes else ""
+    return membercodes, side.get("tally"), names
 
+#uri -> rowid of the votes already in the table
+print("Loading existing votes...")
+existing = {uri: rowid for uri, rowid in cur.execute("SELECT json_extract(JSON, '$.division.uri'), rowid FROM votes")}
+print(f"Found {len(existing)} votes in the database")
+
+skip = 0
 recordno = 0
+inserted = updated = skipped = 0
 
-#looks for records not in the database already
+#looks for new or changed records
 while True:
     url = "https://api.oireachtas.ie/v1/votes?skip=" + str(skip) + "&limit=1000&outcome="
-    response = requests.get(url)
+    print(f"Fetching votes from skip={skip}...")
+    response = requests.get(url, timeout=120)
+    response.raise_for_status()
     response = response.json().get("results")
     if not response:
+        print("No more results")
         break
+    print(f"Got {len(response)} votes")
 
     for b in response:
         division = b["division"]
-
-        #skip if the vote is already in the table
-        if division["uri"] in existing:
-            print("Skipped. VoteNo: " + str(recordno))
-            recordno += 1
-            continue
-
-        print("[SQL STATEMENT INSERTED]. VoteNo: " + str(recordno))
+        uri = division["uri"]
+        number = recordno
         recordno += 1
-        isbill = division["isBill"]
-        vote = division["debate"]["showAs"]
 
-        ta_votes = division.get("tallies", {}).get("taVotes", {})
-        ta_members = ta_votes.get("members", []) if ta_votes else []
-        ta_codes = []
-        for m in ta_members:
-            code = m.get("member", {}).get("memberCode")
-            if code:
-                ta_codes.append(code)
-        ta_membercodes = "|".join(ta_codes)
-        ta_tally = ta_votes.get("tally") if ta_votes else 0
+        rowid = existing.get(uri)
 
-        nil_votes = division.get("tallies", {}).get("nilVotes", {})
-        nil_members = nil_votes.get("members", []) if nil_votes else []
-        nil_codes = []
-        for m in nil_members:
-            code = m.get("member", {}).get("memberCode")
-            if code:
-                nil_codes.append(code)
-        nil_membercodes = "|".join(nil_codes)
-        nil_tally = nil_votes.get("tally") if nil_votes else 0
+        #skip if the stored copy matches the api
+        if rowid is not None:
+            stored = cur.execute("SELECT JSON FROM votes WHERE rowid = ?", (rowid,)).fetchone()[0]
+            if json.loads(stored) == b:
+                print(f"Skipped. VoteNo: {number}")
+                skipped += 1
+                continue
 
-        staon_votes = division.get("tallies", {}).get("staonVotes", {})
-        staon_members = staon_votes.get("members", []) if staon_votes else []
-        staon_codes = []
-        for m in staon_members:
-            code = m.get("member", {}).get("memberCode")
-            if code:
-                staon_codes.append(code)
-        staon_membercodes = "|".join(staon_codes)
-        staon_tally = staon_votes.get("tally") if staon_votes else 0
+        values = (
+            division["isBill"],
+            division["chamber"]["showAs"],
+            division["debate"]["showAs"],
+            *readside(division, "taVotes"),
+            *readside(division, "nilVotes"),
+            *readside(division, "staonVotes"),
+            division["outcome"],
+            b["contextDate"],
+            json.dumps(b)
+        )
 
-        outcome = division["outcome"]
-        contextdate = b["contextDate"]
-        chamber = division["chamber"]["showAs"]
-
-        formembersnames = codestonames(ta_membercodes) if ta_members else ""
-        againstmembersnames = codestonames(nil_membercodes) if nil_members else ""
-        abstainmembersnames = codestonames(staon_membercodes) if staon_members else ""
-
-        #add data to SQLite database
-        cur.execute("""
-            INSERT INTO votes (
-            isBill, Chamber, Vote, ForVoters, ForTally, ForNamesOfMembers, AgainstVoters,
-            AgainstTally, AgainstNamesOfMembers, AbstainVotes, AbstainTally, AbstainNamesOfMembers, Outcome,
-            ContextDate, JSON
-            )
-            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
-        """, (
-            isbill,
-            chamber,
-            vote,
-            ta_membercodes,
-            ta_tally,
-            formembersnames,
-            nil_membercodes,
-            nil_tally,
-            againstmembersnames,
-            staon_membercodes,
-            staon_tally,
-            abstainmembersnames,
-            outcome,
-            contextdate,
-            json.dumps(b),
-        ))
+        if rowid is not None:
+            cur.execute("""
+                UPDATE votes SET
+                isBill = ?, Chamber = ?, Vote = ?,
+                ForVoters = ?, ForTally = ?, ForNamesOfMembers = ?,
+                AgainstVoters = ?, AgainstTally = ?, AgainstNamesOfMembers = ?,
+                AbstainVotes = ?, AbstainTally = ?, AbstainNamesOfMembers = ?,
+                Outcome = ?, ContextDate = ?, JSON = ?
+                WHERE rowid = ?
+            """, values + (rowid,))
+            updated += 1
+            print(f"[UPDATED] VoteNo: {number}")
+        else:
+            cur.execute("""
+                INSERT INTO votes (
+                isBill, Chamber, Vote,
+                ForVoters, ForTally, ForNamesOfMembers,
+                AgainstVoters, AgainstTally, AgainstNamesOfMembers,
+                AbstainVotes, AbstainTally, AbstainNamesOfMembers,
+                Outcome, ContextDate, JSON
+                )
+                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+            """, values)
+            existing[uri] = cur.lastrowid
+            inserted += 1
+            print(f"[INSERTED] VoteNo: {number}")
 
     conn.commit()
+    print(f"Committed batch. So far: {inserted} inserted, {updated} updated, {skipped} skipped")
     if len(response) < 1000:
         break
     skip += 1000
 
 conn.close()
 
-print("done")
+print(f"Done. Inserted: {inserted}, updated: {updated}, skipped: {skipped}")
