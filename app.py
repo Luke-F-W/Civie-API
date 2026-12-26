@@ -104,12 +104,12 @@ def runmember(id):
     return getmember(id)
 
 @app.route("/API/clicks", methods=["GET"])
-@limiter.limit("3600 per minute")
+@limiter.limit("2880 per hour")
 def runclicks():
     return getclicks()
 
 @app.route("/API/clicks", methods=["POST"])
-@limiter.limit("3600 per minute")
+@limiter.limit("2880 per hour")
 def runaddclick():
     return addclick()
 
